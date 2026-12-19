@@ -25,6 +25,16 @@ path = "src/lib.rs"
 name = "synaptics-metallica-mis"
 path = "src/main.rs"
 
+[[bin]]
+# fprintd-compatible D-Bus service (net.reactivated.Fprint) so GNOME /
+# KDE / pam_fprintd can use the sensor. Build with `--features fprintd`.
+name = "synaptics-metallica-fprintd"
+path = "src/bin/fprintd.rs"
+required-features = ["fprintd"]
+
+[features]
+fprintd = ["dep:zbus", "dep:libc", "dep:blocking"]
+
 [dependencies]
 nusb = "0.2"
 thiserror = "2"
@@ -38,8 +48,12 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 subtle = "2"
 p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "arithmetic"] }
+zbus = { version = "5", optional = true }
+libc = { version = "0.2", optional = true }
+blocking = { version = "1", optional = true }
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
