@@ -529,9 +529,35 @@ After PAM wiring, `sudo` prompts for a fingerprint first; on a clean
 match no password is needed. On miss / timeout PAM falls through to
 your existing password auth — no security regression vs the default.
 
-Native fprintd / libfprint integration (so GNOME / KDE Settings see
-the sensor through their normal D-Bus pipes) is on the roadmap; see
-[`TODO.md`](./TODO.md).
+### fprintd D-Bus service (GNOME / KDE / pam_fprintd)
+
+`synaptics-metallica-fprintd` implements fprintd's
+`net.reactivated.Fprint` D-Bus API, so the GNOME lock screen and
+Settings, KDE, `pam_fprintd` and the `fprintd-*` tools use the sensor
+like any libfprint device. It replaces stock fprintd through a systemd
+drop-in, so D-Bus activation and the distro's PAM setup stay as they
+are:
+
+```sh
+cargo build --release --features fprintd
+sudo install -m 0755 target/release/synaptics-metallica-fprintd /usr/local/bin/
+sudo restorecon /usr/local/bin/synaptics-metallica-fprintd   # SELinux systems
+sudo install -D -m 0644 packaging/systemd/fprintd-synaptics-metallica.conf \
+  /etc/systemd/system/fprintd.service.d/synaptics-metallica.conf
+sudo systemctl daemon-reload && sudo systemctl restart fprintd
+
+fprintd-enroll -f right-index-finger
+fprintd-verify
+# Fedora: enable fingerprint login if it isn't already
+sudo authselect enable-feature with-fingerprint && sudo authselect apply-changes
+```
+
+Unix users map to on-device identities like python-validity's
+(`S-1-5-21-111111111-1111111111-1111111111-<uid>`), so prints are
+shared between the two; override per user with `username = S-1-5-…`
+lines in `/etc/synaptics-metallica-mis/user-sid.conf`. Use either this
+service or the `pam_exec` wrapper above, not both. Remove the drop-in
+and `systemctl daemon-reload` to go back to stock fprintd.
 
 ## Caveats and limitations
 
