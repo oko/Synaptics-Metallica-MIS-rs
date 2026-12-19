@@ -149,10 +149,29 @@ impl Channel {
     /// capture-complete). Mirrors upstream's `usb.wait_int()`. Blocks
     /// until the device produces an event.
     pub fn wait_int(&mut self) -> Result<Vec<u8>> {
+        self.int_reader.set_read_timeout(std::time::Duration::MAX);
         let mut buf = vec![0u8; 1024];
         let n = self.int_reader.read(&mut buf)?;
         buf.truncate(n);
         Ok(buf)
+    }
+
+    /// Like [`Self::wait_int`] but gives up after `timeout`, returning
+    /// `Ok(None)`. The pending USB transfer is *not* cancelled, so the
+    /// next call picks up where this one left off: callers poll this in
+    /// a loop to stay responsive to cancellation while waiting for a
+    /// finger.
+    pub fn wait_int_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<Vec<u8>>> {
+        self.int_reader.set_read_timeout(timeout);
+        let mut buf = vec![0u8; 1024];
+        match self.int_reader.read(&mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some(buf))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 }
 

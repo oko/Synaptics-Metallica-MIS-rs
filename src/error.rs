@@ -41,6 +41,12 @@ pub enum Error {
 
     #[error("TLS handshake: HMAC tag did not validate (record was tampered or keys differ)")]
     HandshakeMacMismatch,
+
+    #[error("{what}: device returned status {status:#06x}")]
+    DeviceStatus { what: &'static str, status: u16 },
+
+    #[error("{what}: timed out waiting for the device")]
+    Timeout { what: &'static str },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

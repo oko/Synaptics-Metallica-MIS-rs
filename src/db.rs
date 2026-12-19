@@ -241,6 +241,27 @@ impl SidIdentity {
     }
 }
 
+impl std::str::FromStr for SidIdentity {
+    type Err = Error;
+
+    /// Parse the canonical `S-<rev>-<auth>-<subauth1>-…` string form.
+    fn from_str(s: &str) -> Result<Self> {
+        let bad = |reason| Error::PairingMalformed { reason };
+        let stripped = s.strip_prefix("S-").ok_or(bad("SID must start with 'S-'"))?;
+        let parts: Vec<&str> = stripped.split('-').collect();
+        if parts.len() < 2 {
+            return Err(bad("SID must have at least revision and auth"));
+        }
+        let revision: u8 = parts[0].parse().map_err(|_| bad("SID revision parse failed"))?;
+        let auth: u64 = parts[1].parse().map_err(|_| bad("SID auth parse failed"))?;
+        let subauth = parts[2..]
+            .iter()
+            .map(|p| p.parse::<u32>().map_err(|_| bad("SID subauth parse failed")))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { revision, auth, subauth })
+    }
+}
+
 impl std::fmt::Display for SidIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "S-{}-{}", self.revision, self.auth)?;

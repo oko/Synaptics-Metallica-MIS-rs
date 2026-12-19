@@ -9,10 +9,13 @@ use clap::{Parser, Subcommand};
 use jiff::Timestamp;
 use std::path::Path;
 
+use think_touch::device::{
+    establish_session, fetch_factory_calibration_values, write_enable_then,
+};
 use think_touch::{
     CMD_GET_VERSION, CMD_PROBE_19, Channel, Error, FWEXT_PARTITION, FwextState, Result, RomExtra,
-    RomInfo, TLS_FLASH_PARTITION, blobs, cache, crypto, dmi, handshake, pairing, parse_tls_flash,
-    query_partition, read_flash, send_init, split_status, tls, tls_flash_ids, usb,
+    RomInfo, TLS_FLASH_PARTITION, cache, crypto, dmi, handshake, pairing, parse_tls_flash,
+    query_partition, read_flash, split_status, tls, tls_flash_ids, usb,
 };
 
 #[derive(Parser)]
@@ -548,106 +551,6 @@ where
     f(&mut chan, &session)
 }
 
-/// Open the sensor, run the boot prelude, and complete a TLS-PSK
-/// handshake. Returns the active channel and session ready for app-data.
-fn establish_session() -> Result<(Channel, handshake::Session)> {
-    use nusb::MaybeFuture;
-
-    let sensor = usb::Sensor::open_first()?;
-    println!("opened: {}", sensor.info);
-
-    // Idempotent cleanup: a USB-level reset on the chip clears any TLS
-    // session state left behind by a previous (possibly killed) run.
-    // On a freshly-plugged device this is a no-op.
-    sensor.nusb().reset().wait()?;
-
-    let mut chan = Channel::open(&sensor)?;
-    let pairing_data = load_or_decrypt_pairing(&mut chan)?;
-
-    send_init(&mut chan, &blobs::INIT_HARDCODED_9A)?;
-    let est = handshake::run(
-        &mut chan,
-        &pairing_data.tls_cert,
-        &pairing_data.priv_key,
-        &pairing_data.ecdh_q,
-    )?;
-    Ok((chan, handshake::Session::new(est)))
-}
-
-/// Try the on-disk cache first; fall back to reading flash + AES-CBC
-/// decrypt and write the cache for next time.
-fn load_or_decrypt_pairing(chan: &mut Channel) -> Result<cache::PairingCache> {
-    let host = dmi::HostId::read();
-    let cache_path = Path::new(cache::DEFAULT_PATH);
-
-    if let Ok(c) = cache::PairingCache::load(cache_path) {
-        match c.check_host(&host.product_name, &host.product_serial) {
-            Ok(()) => {
-                log::debug!("pairing cache hit: {}", cache_path.display());
-                return Ok(c);
-            }
-            Err(why) => {
-                log::warn!("ignoring stale pairing cache ({why}); refreshing");
-            }
-        }
-    }
-
-    let buf = read_flash(chan, TLS_FLASH_PARTITION, 0, 0x1000)?;
-    let blocks = parse_tls_flash(&buf)?;
-    let keys = crypto::GwkKeys::derive(&host.product_name, &host.product_serial);
-
-    let priv_blob = blocks
-        .iter()
-        .find(|b| b.id == tls_flash_ids::PRIV_KEY)
-        .ok_or(Error::PairingMalformed { reason: "no priv-key block" })?;
-    let cert_blob = blocks
-        .iter()
-        .find(|b| b.id == tls_flash_ids::TLS_CERT)
-        .ok_or(Error::PairingMalformed { reason: "no TLS cert block" })?;
-    let ecdh_blob = blocks
-        .iter()
-        .find(|b| b.id == tls_flash_ids::ECDH_Q)
-        .ok_or(Error::PairingMalformed { reason: "no ECDH q block" })?;
-
-    let priv_key = pairing::decrypt_priv(&priv_blob.body, &keys)?;
-    let q = pairing::parse_ecdh(&ecdh_blob.body)?;
-
-    let cached = cache::PairingCache {
-        product_name: host.product_name,
-        product_serial: host.product_serial,
-        tls_cert: cert_blob.body.clone(),
-        priv_key,
-        ecdh_q: q,
-    };
-    if let Err(e) = cached.save(cache_path) {
-        // EACCES means the file exists but is owned by another user
-        // (the cache directory's group-write doesn't help us truncate
-        // a foreign-owned file). Print the exact fix.
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            eprintln!(
-                "warn: could not write pairing cache to {0} (Permission denied).\n\
-                 \n\
-                 The file exists but is owned by another user, so even though the\n\
-                 directory is group-writable we can't truncate it. The session\n\
-                 itself is fine — only the cache write failed.\n\
-                 \n\
-                 To make the cache user-writable (assumes you're in the `plugdev`\n\
-                 group from packaging/install.sh):\n\
-                     sudo chgrp plugdev {0}\n\
-                     sudo chmod 0660 {0}\n\
-                 Or just delete it and let the binary recreate it:\n\
-                     sudo rm -f {0}\n",
-                cache_path.display(),
-            );
-        } else {
-            log::warn!("could not write pairing cache to {}: {e}", cache_path.display());
-        }
-    } else {
-        log::info!("wrote pairing cache to {}", cache_path.display());
-    }
-    Ok(cached)
-}
-
 fn tls_handshake() -> Result<()> {
     with_session(|chan, session| {
         println!("HANDSHAKE OK ✓");
@@ -1003,44 +906,6 @@ fn factory_calibration() -> Result<()> {
 /// `factory_bits(0x0e00)` reply), with the 4-byte vendor header
 /// stripped. Used both for `subst_value` extraction and for baking
 /// into the cmd-02 IDENTIFY program via [`build_cmd_02`].
-fn fetch_factory_calibration_values(
-    chan: &mut Channel,
-    session: &handshake::Session,
-) -> Result<Vec<u8>> {
-    let mut req = Vec::with_capacity(9);
-    req.push(0x6f);
-    req.extend_from_slice(&0x0e00u16.to_le_bytes());
-    req.extend_from_slice(&0u16.to_le_bytes());
-    req.extend_from_slice(&0u32.to_le_bytes());
-    let resp = session.cmd(chan, &req)?;
-    let (status, payload) = split_status(&resp)?;
-    if status != 0 || payload.len() < 8 {
-        return Err(Error::PairingMalformed { reason: "factory_bits(0x0e00) failed" });
-    }
-    let entries = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
-    let mut p = &payload[8..];
-    let mut subtag3: Option<&[u8]> = None;
-    for _ in 0..entries {
-        if p.len() < 12 {
-            break;
-        }
-        let len = u16::from_le_bytes([p[4], p[5]]) as usize;
-        let subtag = u16::from_le_bytes([p[8], p[9]]);
-        if p.len() < 12 + len {
-            break;
-        }
-        if subtag == 3 {
-            subtag3 = Some(&p[12..12 + len]);
-        }
-        p = &p[12 + len..];
-    }
-    let value = subtag3.ok_or(Error::PairingMalformed { reason: "no subtag=3 in factory_bits" })?;
-    if value.len() < 4 {
-        return Err(Error::PairingMalformed { reason: "factory_calibration_values too short" });
-    }
-    Ok(value[4..].to_vec())
-}
-
 /// Fetch `factory_calibration_values[key_calibration_line]` over TLS.
 /// Helper used by `try-identify`; returns the single byte the device
 /// expects as `subst_value` in `patch_timeslot_again`.
@@ -1236,58 +1101,7 @@ fn diagnose() -> Result<()> {
 /// Parse a canonical Microsoft SID string (`S-<rev>-<auth>-<sub1>-<sub2>-…`)
 /// into a [`SidIdentity`]. Returns a structured error on bad input.
 fn parse_sid_string(s: &str) -> Result<think_touch::db::SidIdentity> {
-    use think_touch::db::SidIdentity;
-    let stripped = s.strip_prefix("S-")
-        .ok_or(Error::PairingMalformed { reason: "SID must start with 'S-'" })?;
-    let parts: Vec<&str> = stripped.split('-').collect();
-    if parts.len() < 2 {
-        return Err(Error::PairingMalformed { reason: "SID must have at least revision and auth" });
-    }
-    let revision: u8 = parts[0]
-        .parse()
-        .map_err(|_| Error::PairingMalformed { reason: "SID revision parse failed" })?;
-    let auth: u64 = parts[1]
-        .parse()
-        .map_err(|_| Error::PairingMalformed { reason: "SID auth parse failed" })?;
-    let mut subauth = Vec::with_capacity(parts.len() - 2);
-    for sub in &parts[2..] {
-        let v: u32 = sub
-            .parse()
-            .map_err(|_| Error::PairingMalformed { reason: "SID subauth parse failed" })?;
-        subauth.push(v);
-    }
-    Ok(SidIdentity { revision, auth, subauth })
-}
-
-/// `write_enable` followed by a single TLS command, with `call_cleanups`
-/// in a "finally" position. Mirrors upstream's `db_write_enable` +
-/// command + `call_cleanups()` triplet used by every flash-modifying
-/// op (cmd 0x47 new-record, cmd 0x48 del-record, etc).
-fn write_enable_then(
-    chan: &mut Channel,
-    session: &handshake::Session,
-    cmd_payload: &[u8],
-) -> Result<Vec<u8>> {
-    use think_touch::blobs::DB_WRITE_ENABLE_9A;
-    // Step 1: send the write-enable capsule. Status must be OK.
-    let resp = session.cmd(chan, &DB_WRITE_ENABLE_9A)?;
-    let (s, _) = split_status(&resp)?;
-    if s != 0 {
-        return Err(Error::PairingMalformed { reason: "db_write_enable rejected" });
-    }
-    // Step 2: send the actual command. Capture the result; we still
-    // need to call_cleanups even on error.
-    let result = session.cmd(chan, cmd_payload);
-    // Step 3: cleanup (cmd 0x1a). Status 0x0491 = "nothing to commit"
-    // is treated as OK per upstream `flash.py:115-120`.
-    let cleanup = session.cmd(chan, &[0x1a]);
-    if let Ok(rsp) = cleanup {
-        let (s, _) = split_status(&rsp).unwrap_or((0xffff, &[]));
-        if s != 0 && s != 0x0491 {
-            eprintln!("  warn: call_cleanups returned status 0x{s:04x}");
-        }
-    }
-    result
+    s.parse()
 }
 
 #[allow(clippy::too_many_lines)]

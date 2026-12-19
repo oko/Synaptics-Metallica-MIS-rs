@@ -15,6 +15,7 @@ pub mod capture;
 pub mod chunks;
 pub mod crypto;
 pub mod db;
+pub mod device;
 pub mod dmi;
 pub mod enroll;
 pub mod error;
